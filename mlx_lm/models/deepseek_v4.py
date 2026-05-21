@@ -1088,8 +1088,12 @@ class Model(nn.Module):
 
         top_remap = {
             "embed.weight": "model.embed_tokens.weight",
+            "embed.scales": "model.embed_tokens.scales",
+            "embed.biases": "model.embed_tokens.biases",
             "norm.weight": "model.norm.weight",
             "head.weight": "lm_head.weight",
+            "head.scales": "lm_head.scales",
+            "head.biases": "lm_head.biases",
             "hc_head_fn": "model.hc_head.fn",
             "hc_head_base": "model.hc_head.base",
             "hc_head_scale": "model.hc_head.scale",
@@ -1111,6 +1115,22 @@ class Model(nn.Module):
             remapped[nk] = v
         weights = remapped
 
+        # Older mlx-community conversions stored experts pre-stacked under
+        # `ffn.experts.wK.{weight,scales,biases}` rather than per-expert
+        # `ffn.experts.E.wK.{...}`. Rename directly to switch_mlp targets.
+        for layer_idx in range(n_layers):
+            prefix = f"model.layers.{layer_idx}.ffn.experts"
+            for src, dst in (
+                ("w1", "gate_proj"),
+                ("w2", "down_proj"),
+                ("w3", "up_proj"),
+            ):
+                for suffix in ("weight", "scales", "biases"):
+                    old_k = f"{prefix}.{src}.{suffix}"
+                    new_k = f"model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"
+                    if old_k in weights and new_k not in weights:
+                        weights[new_k] = weights.pop(old_k)
+
         for layer_idx in range(n_layers):
             prefix = f"model.layers.{layer_idx}.ffn.experts"
             for src, dst in (
@@ -1128,6 +1148,20 @@ class Model(nn.Module):
                         weights[
                             f"model.layers.{layer_idx}.ffn.switch_mlp.{dst}.{suffix}"
                         ] = mx.stack(stacked)
+
+        # Older mlx-community conversions split wo_a into o_groups separate
+        # Linear modules under `attn.wo_a.{0..o_groups-1}.{...}`. Stack along
+        # axis 0 into the MultiLinear (num_heads, output_dims, input_dims) layout.
+        for layer_idx in range(n_layers):
+            prefix = f"model.layers.{layer_idx}.attn.wo_a"
+            for suffix in ("weight", "scales", "biases"):
+                key0 = f"{prefix}.0.{suffix}"
+                if key0 in weights:
+                    stacked = [
+                        weights.pop(f"{prefix}.{g}.{suffix}")
+                        for g in range(self.args.o_groups)
+                    ]
+                    weights[f"{prefix}.{suffix}"] = mx.stack(stacked, axis=0)
 
         # Reshape wo_a from nn.Linear (2D) to MultiLinear (3D) for all layers
         for layer_idx in range(n_layers):
